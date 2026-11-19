@@ -1,0 +1,113 @@
+name: Retain latest release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: retain-latest-release
+  cancel-in-progress: false
+
+jobs:
+  retain-latest:
+    if: github.repository == 'Fatexyz/MapleStarHelper-Updates' && (github.event_name == 'workflow_dispatch' || !github.event.release.prerelease)
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Verify latest downloads and prune older releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          releases_api="repos/$GITHUB_REPOSITORY/releases"
+          release_url="https://github.com/$GITHUB_REPOSITORY/releases"
+          version_tag='^v[0-9]{8}\.[0-9]{6}$'
+
+          latest=$(gh api "$releases_api/latest")
+          latest_id=$(jq -er '.id | numbers' <<< "$latest")
+          latest_tag=$(jq -er --arg pattern "$version_tag" '
+            select(.draft == false and .prerelease == false)
+            | .tag_name | select(test($pattern))
+          ' <<< "$latest")
+
+          assert_latest() {
+            local current_id
+            current_id=$(gh api "$releases_api/latest" --jq '.id')
+            if [[ "$current_id" != "$latest_id" ]]; then
+              echo "::error::Latest release changed during cleanup. Run again against the new latest release."
+              return 1
+            fi
+          }
+
+          older_releases() {
+            gh api --paginate --slurp "$releases_api" |
+              jq -r --arg tag "$latest_tag" --arg pattern "$version_tag" --argjson id "$latest_id" '
+                flatten[]
+                | select(.draft == false and .prerelease == false and .id != $id)
+                | select((.tag_name | test($pattern)) and .tag_name < $tag)
+                | [.id, .tag_name] | @tsv
+              '
+          }
+
+          scratch=$(mktemp -d)
+          trap 'rm -rf -- "$scratch"' EXIT
+          curl_options=(--fail --location --silent --show-error --retry 3
+            --proto '=https' --proto-redir '=https' --retry-all-errors --connect-timeout 10 --max-time 120 --retry-max-time 180)
+          manifest="$scratch/update-lulu.json"
+          curl "${curl_options[@]}" --output "$manifest" "$release_url/latest/download/update-lulu.json"
+          packages=$(jq -er --arg version "${latest_tag#v}" --arg base "$release_url/download/$latest_tag" '
+            select(.schema == 1 and .version == $version)
+            | .packages | select(type == "object" and length > 0)
+            | select(all(to_entries[];
+                (.key == "macos-arm64" or .key == "windows-x64")
+                and .value.name == ("LuLu-" + .key + ".zip")
+                and .value.url == ($base + "/" + .value.name)
+                and (.value.size | type == "number" and . > 0 and floor == .)
+                and (.value.sha256 | type == "string" and test("^[0-9a-f]{64}$"))
+              ))
+            | to_entries[] | [.value.name, .value.size, .value.sha256] | @tsv
+          ' "$manifest") || {
+            echo "::error::The public update manifest is invalid for $latest_tag."
+            exit 1
+          }
+
+          while IFS=$'\t' read -r name size sha256; do
+            asset_url="$release_url/download/$latest_tag/$name"
+            jq -e --arg name "$name" --arg url "$asset_url" --argjson size "$size" --arg digest "sha256:$sha256" '
+              any(.assets[]; .name == $name and .state == "uploaded" and
+                .browser_download_url == $url and .size == $size and .digest == $digest)
+            ' <<< "$latest" >/dev/null || {
+              echo "::error::GitHub asset metadata does not match the manifest for $name."
+              exit 1
+            }
+
+            package="$scratch/$name"
+            curl "${curl_options[@]}" --output "$package" "$asset_url"
+            if [[ "$(stat -c %s "$package")" != "$size" ]]; then
+              echo "::error::Size mismatch for $name."
+              exit 1
+            fi
+            printf '%s  %s\n' "$sha256" "$package" | sha256sum --check
+          done <<< "$packages"
+
+          assert_latest
+          older=$(older_releases)
+          if [[ -n "$older" ]]; then
+            while IFS=$'\t' read -r id tag; do
+              assert_latest
+              gh api --method DELETE --silent "$releases_api/$id"
+              echo "Deleted release $tag ($id)."
+            done <<< "$older"
+          fi
+
+          assert_latest
+          remaining=$(older_releases)
+          if [[ -n "$remaining" ]]; then
+            echo "::error::Older releases remain after cleanup."
+            exit 1
+          fi
+          echo "Verified downloads and retained $latest_tag."
