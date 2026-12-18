@@ -53,6 +53,21 @@ jobs:
               '
           }
 
+          older_tags() {
+            # Also remove version tags left behind by previously deleted releases.
+            # Never remove a live release, draft, newer tag, or non-version ref.
+            local keep
+            keep=$(gh api --paginate --slurp "$releases_api?per_page=100" |
+              jq -ce '[.[][] | .tag_name]') || return 1
+            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/tags?per_page=100" |
+              jq -r --arg tag "$latest_tag" --arg pattern "$version_tag" --argjson keep "$keep" '
+                .[][] | .name as $name
+                | select(($name | test($pattern)) and $name < $tag)
+                | select(($keep | index($name)) == null)
+                | $name
+              '
+          }
+
           scratch=$(mktemp -d)
           trap 'rm -rf -- "$scratch"' EXIT
           curl_options=(--fail --location --silent --show-error --retry 3
@@ -108,6 +123,20 @@ jobs:
           remaining=$(older_releases)
           if [[ -n "$remaining" ]]; then
             echo "::error::Older releases remain after cleanup."
+            exit 1
+          fi
+          tags=$(older_tags)
+          if [[ -n "$tags" ]]; then
+            while IFS= read -r tag; do
+              assert_latest
+              gh api --method DELETE --silent "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag"
+              echo "Deleted old version tag $tag."
+            done <<< "$tags"
+          fi
+          assert_latest
+          remaining=$(older_tags)
+          if [[ -n "$remaining" ]]; then
+            echo "::error::Older version tags remain after cleanup."
             exit 1
           fi
           echo "Verified downloads and retained $latest_tag."
