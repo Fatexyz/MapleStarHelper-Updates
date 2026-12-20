@@ -18,6 +18,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
+      - name: Remove text from latest release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          releases_api="repos/$GITHUB_REPOSITORY/releases"
+          latest=$(gh api "$releases_api/latest")
+          latest_id=$(jq -er '.id | numbers' <<< "$latest")
+          if [[ -n "$(jq -r '.body // ""' <<< "$latest")" ]]; then
+            gh api --method PATCH --field body='' --silent "$releases_api/$latest_id"
+          fi
+          if [[ -n "$(gh api "$releases_api/$latest_id" --jq '.body // ""')" ]]; then
+            echo "::error::Latest release still has a text description."
+            exit 1
+          fi
+
       - name: Verify latest downloads and prune older releases
         shell: bash
         env:
