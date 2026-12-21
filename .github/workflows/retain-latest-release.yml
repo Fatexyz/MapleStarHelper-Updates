@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
-      - name: Remove text from latest release
+      - name: Remove text and external model assets from latest release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -31,6 +31,20 @@ jobs:
           fi
           if [[ -n "$(gh api "$releases_api/$latest_id" --jq '.body // ""')" ]]; then
             echo "::error::Latest release still has a text description."
+            exit 1
+          fi
+          for asset_name in DNN.zip DNN.zip.sha256; do
+            asset_id=$(jq -r --arg name "$asset_name" '
+              .assets[] | select(.name == $name) | .id
+            ' <<< "$latest")
+            if [[ -n "$asset_id" ]]; then
+              gh api --method DELETE --silent "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
+              echo "Removed externally maintained asset $asset_name."
+            fi
+          done
+          if gh api "$releases_api/$latest_id" --jq '.assets[].name' |
+             grep -Exq 'DNN\.zip(\.sha256)?'; then
+            echo "::error::Externally maintained DNN assets remain on the release."
             exit 1
           fi
 
@@ -123,6 +137,14 @@ jobs:
               exit 1
             fi
             printf '%s  %s\n' "$sha256" "$package" | sha256sum --check
+            entries=$(unzip -Z1 "$package") || {
+              echo "::error::Cannot inspect package entries for $name."
+              exit 1
+            }
+            if grep -Eiq '(^|/)DNN\.zip$' <<< "$entries"; then
+              echo "::error::Externally maintained DNN.zip must not be bundled in $name."
+              exit 1
+            fi
           done <<< "$packages"
 
           assert_latest
